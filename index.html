@@ -630,6 +630,8 @@ function chooseMode(m) {
 
 async function choosePlans() {
   if (!window.showDirectoryPicker) { msg('This browser cannot choose folders. Use Edge or Chrome.'); return; }
+  // Confirm the remembered output folder while this click is still active.
+  await confirmSavedOutput();
   let dir;
   try { dir = await window.showDirectoryPicker({ mode: 'readwrite' }); }
   catch (e) { return; }   // cancelled
@@ -698,6 +700,15 @@ async function restoreSavedOutput() {
   catch (e) { console.warn('Could not read the saved output folder:', e); savedOutput = null; }
   outDir = await usableSavedOutput();
   showOutputChip();
+}
+// Asks the browser to allow writing to the remembered folder. Must run during a click.
+async function confirmSavedOutput() {
+  if (!savedOutput) return;
+  try {
+    if ((await savedOutput.queryPermission({ mode: 'readwrite' })) !== 'granted') {
+      await savedOutput.requestPermission({ mode: 'readwrite' });
+    }
+  } catch (e) { console.warn('Could not confirm the saved output folder:', e); }
 }
 // The saved folder, only if the browser still allows writing to it without asking.
 async function usableSavedOutput() {
