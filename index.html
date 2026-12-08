@@ -527,11 +527,27 @@ async function appendLog(dir, name, text) {
   try { old = await (await (await dir.getFileHandle(name)).getFile()).text(); } catch (e) { /* first entry */ }
   await writeFile(dir, name, old + text);
 }
-async function writeFile(dir, name, data) {
+// Retries a step when a synced folder (such as OneDrive) briefly reports a file as not found.
+async function withRetry(fn, label) {
+  let delay = 800;
+  for (let attempt = 1; ; attempt++) {
+    try { return await fn(); }
+    catch (e) {
+      if (e.name !== 'NotFoundError' || attempt >= 4) throw e;
+      msg(`${label}: the folder did not respond. Retrying (attempt ${attempt + 1} of 4)...`);
+      await new Promise(r => setTimeout(r, delay));
+      delay *= 2;
+    }
+  }
+}
+async function writeFileOnce(dir, name, data) {
   const fh = await dir.getFileHandle(name, { create: true });
   const w = await fh.createWritable();
   await w.write(data);
   await w.close();
+}
+function writeFile(dir, name, data) {
+  return withRetry(() => writeFileOnce(dir, name, data), name);
 }
 function setChip(dotId, textId, on, text) {
   $(textId).textContent = text;
@@ -621,9 +637,9 @@ async function choosePlans() {
   applyJob = null;
   autoJob = null;
   plansDir = dir;
-  outDir = dir;
+  outDir = await usableSavedOutput();   // the plans folder is never the default output
   setChip('dot-plans', 'p-plans', true, dir.name);
-  setChip('dot-out', 'p-out', true, dir.name + ' (new "Redacted Documents" folder)');
+  showOutputChip();
   modeChoice = null;
   modeWait(true);
   msg('Please stand by. Scanning for PDFs...');
@@ -649,11 +665,79 @@ async function choosePlans() {
   askMode(await findStoppedRun());
 }
 
+// ---- Output folder, remembered on this computer between sessions ----
+let savedOutput = null;   // the output folder chosen last time, or null
+const OUT_DB = 'SealRedact', OUT_STORE = 'folders';
+function idbOpen() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(OUT_DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(OUT_STORE);
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbSet(key, val) {
+  const db = await idbOpen();
+  return new Promise((res, rej) => {
+    const t = db.transaction(OUT_STORE, 'readwrite');
+    t.objectStore(OUT_STORE).put(val, key);
+    t.oncomplete = () => res();
+    t.onerror = () => rej(t.error);
+  });
+}
+async function idbGet(key) {
+  const db = await idbOpen();
+  return new Promise((res, rej) => {
+    const q = db.transaction(OUT_STORE).objectStore(OUT_STORE).get(key);
+    q.onsuccess = () => res(q.result || null);
+    q.onerror = () => rej(q.error);
+  });
+}
+async function restoreSavedOutput() {
+  try { savedOutput = await idbGet('output'); }
+  catch (e) { console.warn('Could not read the saved output folder:', e); savedOutput = null; }
+  outDir = await usableSavedOutput();
+  showOutputChip();
+}
+// The saved folder, only if the browser still allows writing to it without asking.
+async function usableSavedOutput() {
+  if (!savedOutput) return null;
+  try { return (await savedOutput.queryPermission({ mode: 'readwrite' })) === 'granted' ? savedOutput : null; }
+  catch (e) { return null; }
+}
+function showOutputChip() {
+  if (outDir) setChip('dot-out', 'p-out', true, outDir.name + ' (new "Redacted Documents" folder)');
+  else if (savedOutput) setChip('dot-out', 'p-out', false, savedOutput.name + ' (click Output location to confirm)');
+  else setChip('dot-out', 'p-out', false, 'not set: click Output location');
+}
+function useOutput(h) {
+  outDir = h;
+  savedOutput = h;
+  idbSet('output', h).catch(err => console.warn('Could not remember the output folder:', err));
+  showOutputChip();
+  msg(`Output folder set to "${h.name}". The app will remember it on this computer.`);
+}
 async function chooseOutput() {
   if (!window.showDirectoryPicker) return;
-  try { outDir = await window.showDirectoryPicker({ mode: 'readwrite' }); }
-  catch (e) { return; }
-  setChip('dot-out', 'p-out', true, outDir.name + ' (new "Redacted Documents" folder)');
+  // A remembered folder the browser has not confirmed yet: one click confirms it.
+  if (savedOutput && !outDir) {
+    try {
+      if ((await savedOutput.requestPermission({ mode: 'readwrite' })) === 'granted') { useOutput(savedOutput); return; }
+    } catch (e) { console.warn(e); }
+  }
+  let h;
+  try { h = await window.showDirectoryPicker({ mode: 'readwrite' }); }
+  catch (e) { return; }   // cancelled
+  useOutput(h);
+}
+// Stops a run that has no output folder, or that would write into the plans folder.
+async function outputReady() {
+  if (!outDir) { msg('Choose an output location first (Output location button). It should not be the plans folder.'); return false; }
+  if (plansDir && typeof outDir.isSameEntry === 'function' && await outDir.isSameEntry(plansDir)) {
+    msg('The output location is the same folder as the plans. Choose a different output location.');
+    return false;
+  }
+  return true;
 }
 
 // ---- Page review ----
@@ -919,7 +1003,7 @@ async function redactPdf(bytes, boxesByPage, trainDir, stem, rel, ctl) {
 
     if (p < ctl.startPage) {
       // Redacted before the run stopped: reuse the saved image.
-      const saved = await (await ctl.fileDir.getFileHandle(imgName)).getFile();
+      const saved = await withRetry(async () => (await ctl.fileDir.getFileHandle(imgName)).getFile(), imgName);
       const img = await out.embedJpg(new Uint8Array(await saved.arrayBuffer()));
       out.addPage([pts.width, pts.height]).drawImage(img, { x: 0, y: 0, width: pts.width, height: pts.height });
       continue;
@@ -1010,6 +1094,7 @@ async function saveJob(status) {
 
 async function applyAllInner(force, auto = false) {
   if (!plansDir || !pages.length) { msg('Choose a plans folder first.'); return; }
+  if (!(await outputReady())) return;
   saveCurrent(!auto);
   const unreviewed = pages.filter(p => !review.get(files[p.fi].rel + '|' + p.pno)?.reviewed).length;
   if (unreviewed && !force) {
@@ -1055,7 +1140,7 @@ async function runApplyJob() {
       const stem = stemOf(f.rel);
       runWhere = f.rel;
       msg(`File ${fi + 1} of ${files.length}: ${f.name}`);
-      const bytes = new Uint8Array(await (await f.handle.getFile()).arrayBuffer());
+      const bytes = new Uint8Array(await withRetry(async () => (await f.handle.getFile()).arrayBuffer(), f.name));
       const srcDigest = await sha256Hex(bytes);
       if (job.nextPage > 1 && job.srcDigests[f.rel] !== srcDigest) {
         // The file changed since the run stopped, so it is redacted again from its first page.
@@ -1183,6 +1268,7 @@ async function applyAll(force, auto = false) {
 async function autoRedactAll() {
   if (!plansDir || !pages.length) { msg('Choose a plans folder first.'); return; }
   if (!(window.sealDetect && window.sealDetect.isLoaded())) { msg('Load the seal model first.'); return; }
+  if (!(await outputReady())) return;
   if (runBusy || pendingRun()) { msg('Finish or resume the unfinished run first.'); return; }
   const ok = confirm(`Find seals on all ${pages.length} page(s)?\n\n` +
     'Nothing is locked in yet. You will review the pages, then click Lock in Redactions. ' +
@@ -1262,6 +1348,7 @@ $('apply').onclick = () => applyAll(true, autoRunUsed);
   try {
     msg('Loading...');
     await loadLibs();
+    await restoreSavedOutput();
     msg('Ready. Choose a plans folder to begin.');
   } catch (e) {
     msg('Could not load the PDF library: ' + e.message);
