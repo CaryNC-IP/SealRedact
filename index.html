@@ -121,6 +121,8 @@ body > :not(#rain):not(#ov):not(#review-note){position:relative;z-index:1}
 .ov-row .btn{height:28px;padding:0 12px;font-size:12px}
 .ov-path{font-family:Consolas,"Cascadia Mono",monospace;font-size:12.5px;color:var(--text) !important;user-select:all}
 .ov-note{padding:9px 12px;font-size:12px;line-height:1.5;color:var(--muted);border-top:1px solid var(--line)}
+.ov-detail{margin-top:12px;max-height:200px;overflow:auto;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#101420;color:#c9d0dd;font-family:Consolas,"Cascadia Mono",monospace;font-size:11.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word}
+.card-file.wrap{white-space:normal;overflow:visible;text-overflow:clip;word-break:break-word}
 #mode[hidden]{display:none}
 #wrap{position:relative}
 #mode{position:absolute;inset:0;z-index:50;display:grid;place-items:center;background:rgba(5,7,11,.66);backdrop-filter:blur(3px)}
@@ -274,7 +276,9 @@ body > :not(#rain):not(#ov):not(#review-note){position:relative;z-index:1}
     </div>
     <div class="ov-list" id="ov-list" hidden></div>
     <div class="ov-note" id="ov-ask" hidden></div>
+    <div class="ov-detail" id="ov-detail" hidden></div>
     <div class="card-foot">
+      <button class="btn" id="ov-copy" hidden>Copy details</button>
       <button class="btn" id="ov-stop" hidden>Stop and Resume Later</button>
       <button class="btn primary" id="ov-resume" hidden>Resume</button>
       <button class="btn" id="ov-close" hidden>Close</button>
@@ -372,6 +376,10 @@ function progStart(total, title = 'Applying redactions') {
   $('ov-close').textContent = 'Close';
   $('ov-new').hidden = true;
   $('ov-ask').hidden = true;
+  $('ov-detail').hidden = true;
+  $('ov-copy').hidden = true;
+  $('ov-copy').textContent = 'Copy details';
+  $('ov-file').classList.remove('wrap');
   $('ov-resume').hidden = true;
   const stopBtn = $('ov-stop');
   stopBtn.hidden = false;
@@ -418,6 +426,10 @@ function progFail(e, onResume) {
   fill.classList.add('err');
   $('ov-title').textContent = 'Stopped with an error';
   $('ov-file').textContent = e.message;
+  $('ov-file').classList.add('wrap');
+  $('ov-detail').textContent = errorReport(e);
+  $('ov-detail').hidden = false;
+  $('ov-copy').hidden = false;
   $('ov-eta').textContent = onResume ? 'Resume picks up at the file or page that failed.' : '';
   $('ov-close').textContent = onResume ? 'Cancel' : 'Close';
   $('ov-new').hidden = true;
@@ -436,6 +448,21 @@ $('ov-close').onclick = () => {
 };
 $('review-ok').onclick = () => { $('review-note').hidden = true; };
 $('ov-new').onclick = startNewRedaction;
+$('ov-copy').onclick = async () => {
+  const box = $('ov-detail');
+  try {
+    await navigator.clipboard.writeText(box.textContent);
+    $('ov-copy').textContent = 'Copied';
+  } catch (e) {
+    // Clipboard blocked: select the text so Ctrl+C works.
+    const range = document.createRange();
+    range.selectNodeContents(box);
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    $('ov-copy').textContent = 'Press Ctrl+C';
+  }
+};
 $('ov-stop').onclick = () => {
   stopRequested = true;
   const b = $('ov-stop');
@@ -488,6 +515,17 @@ function canvasJpeg(cv, q) {
     if (!b) return bad(new Error('JPEG encode failed'));
     ok(new Uint8Array(await b.arrayBuffer()));
   }, 'image/jpeg', q));
+}
+// Full details of an error, shown on the card and saved to _work\error.log.
+function errorReport(e) {
+  return `[${new Date().toLocaleString()}] ${e && e.name}: ${e && e.message}\n` +
+    `Where: ${runWhere || 'before the first page'}\n` +
+    `Stack:\n${(e && e.stack) || '(none)'}\n\n`;
+}
+async function appendLog(dir, name, text) {
+  let old = '';
+  try { old = await (await (await dir.getFileHandle(name)).getFile()).text(); } catch (e) { /* first entry */ }
+  await writeFile(dir, name, old + text);
 }
 async function writeFile(dir, name, data) {
   const fh = await dir.getFileHandle(name, { create: true });
@@ -854,6 +892,7 @@ document.addEventListener('keydown', e => {
 // computer shutting down), the next run continues from the last saved page. Saved page images
 // are already redacted, so no unredacted copies are kept in the work folder.
 const WORK_DIR = '_work';
+let runWhere = '';   // file and page being redacted, recorded if a run fails
 let stopRequested = false;   // set by the Stop and Resume Later button (or Cancel while finding seals)
 class StopRequest extends Error {
   constructor() { super('Stopped by the user'); this.name = 'StopRequest'; }
@@ -887,6 +926,7 @@ async function redactPdf(bytes, boxesByPage, trainDir, stem, rel, ctl) {
     }
 
     checkStop();
+    runWhere = rel + ', page ' + p;
     msg(`Redacting ${rel}: page ${p} of ${src.numPages}`);
     progLabel(`${rel}, page ${p} of ${src.numPages}`);
 
@@ -1013,6 +1053,7 @@ async function runApplyJob() {
       job.nextFile = fi;
       const f = files[fi];
       const stem = stemOf(f.rel);
+      runWhere = f.rel;
       msg(`File ${fi + 1} of ${files.length}: ${f.name}`);
       const bytes = new Uint8Array(await (await f.handle.getFile()).arrayBuffer());
       const srcDigest = await sha256Hex(bytes);
@@ -1063,7 +1104,10 @@ async function runApplyJob() {
   } catch (e) {
     await saveJob('stopped').catch(err => console.warn(err));
     if (e instanceof StopRequest) progStopped();
-    else progFail(e, resumeInSession);
+    else {
+      await appendLog(job.workDir, 'error.log', errorReport(e)).catch(err => console.warn(err));
+      progFail(e, resumeInSession);
+    }
   }
 }
 
